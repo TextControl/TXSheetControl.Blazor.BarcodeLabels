@@ -1,0 +1,166 @@
+@page "/"
+@using TXTextControl.TXSheetControl.Blazor
+@using TXTextControl.TXSheetControl.Server
+@using TXSheetControl.Blazor.BarcodeLabels.Services
+@inject HttpClient Http
+@inject IJSRuntime JS
+
+<PageTitle>Barcodes and QR Codes in a Blazor Spreadsheet</PageTitle>
+
+<main>
+    <header>
+        <p class="eyebrow">BLAZOR · TX SHEET CONTROL</p>
+        <h1>Live barcodes and QR codes in a spreadsheet</h1>
+        <p>Order identifiers and links stay connected to your worksheet data.</p>
+    </header>
+    <section class="toolbar" aria-label="Order label actions">
+        <label for="order-number">First order number</label>
+        <input id="order-number" @bind="orderNumber" @bind:event="oninput" maxlength="24" />
+        <button @onclick="UpdateOrderAsync" disabled="@Unavailable">Update order</button>
+        <button @onclick="SaveXlsxAsync" disabled="@Unavailable" class="secondary">Download XLSX</button>
+        <button @onclick="SavePdfAsync" disabled="@Unavailable" class="secondary">Download PDF</button>
+        <button @onclick="SaveLiveAsync" disabled="@Unavailable" class="secondary">Save live workbook</button>
+        <button @onclick="ReopenXlsxAsync" disabled="@Unavailable" class="secondary">Reopen exported XLSX</button>
+    </section>
+    <label class="open-file">Reopen this sample's XLSX or TXWB
+        <InputFile OnChange="OpenAsync" accept=".xlsx,.txwb" disabled="@Unavailable" />
+    </label>
+    <p class="status" role="status">@status</p>
+    @if (options is not null)
+    {
+        <TXSheetControl Options="options" Height="860" Ready="ReadyAsync" Error="OnError" />
+    }
+    <p class="hint">Edit the order numbers directly in column A, or use Update order. Open the Packing Label worksheet to see a floating QR code.</p>
+    @if (notices.Length > 0)
+    {
+        <details>
+            <summary>Workbook diagnostics (@notices.Length)</summary>
+            <ul>
+                @foreach (var notice in notices)
+                {
+                    <li>@notice</li>
+                }
+            </ul>
+        </details>
+    }
+</main>
+
+@code {
+    SheetControlOptions? options;
+    BlazorSheetControl? control;
+    Worksheet? labels;
+    string orderNumber = "00012345";
+    string status = "Loading spreadsheet…";
+    string[] notices = [];
+    bool busy;
+    bool Unavailable => control is null || labels is null || busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            options = new()
+            {
+                License = await Http.GetStringAsync("tx-sheet-control-license.txt"),
+                Theme = "light",
+                Locale = "en-US",
+                Rows = 40,
+                Columns = 12
+            };
+        }
+        catch (Exception)
+        {
+            status = "Copy your TX Sheet Control browser license to wwwroot/tx-sheet-control-license.txt, then reload.";
+        }
+    }
+
+    async Task ReadyAsync(BlazorSheetControl editor)
+    {
+        try
+        {
+            labels = await BarcodeWorkbook.CreateAsync(editor.Workbook);
+            control = editor;
+            await editor.SelectRangeAsync(labels, "A5");
+            status = "Ready. Three Code 128 barcodes and three QR links are bound to the order data.";
+        }
+        catch (Exception exception) { status = exception.Message; }
+    }
+
+    void OnError(SheetControlErrorEventArgs error) => status = error.Message;
+
+    Task UpdateOrderAsync() => RunAsync(async () =>
+    {
+        if (string.IsNullOrWhiteSpace(orderNumber) || orderNumber.Any(character => !char.IsAsciiLetterOrDigit(character) && character != '-'))
+            throw new InvalidOperationException("Use letters, digits, or hyphens for this sample's order identifier.");
+        await labels!.Cell("A5").SetTextAsync(orderNumber);
+        await control!.Workbook.RecalculateAsync();
+        status = $"Order {orderNumber} applied. Its Code 128, QR link, and packing-label codes now use the new identifier.";
+    });
+
+    Task SaveXlsxAsync() => RunAsync(async () =>
+    {
+        var bytes = await control!.SaveAsync(StreamType.SpreadsheetML);
+        notices = (await control.GetXlsxWarningsAsync()).Select(warning => warning.Message).ToArray();
+        await JS.InvokeVoidAsync("labelDownloads.save", "order-labels.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
+        status = "XLSX exported. Excel displays barcode pictures; reopening in TX Sheet Control restores the live bindings.";
+    });
+
+    Task SavePdfAsync() => RunAsync(async () =>
+    {
+        var bytes = await control!.SaveAsync(StreamType.PDF, new SaveOptions
+        {
+            Pdf = new() { Sheet = labels!, Title = "Order Labels", Locale = "en-US" }
+        });
+        await JS.InvokeVoidAsync("labelDownloads.save", "order-labels.pdf", "application/pdf", bytes);
+        status = "The Order Labels worksheet was exported to a landscape A4 PDF.";
+    });
+
+    Task SaveLiveAsync() => RunAsync(async () =>
+    {
+        var bytes = await control!.SaveAsync(StreamType.InternalWorkbookFormat);
+        await JS.InvokeVoidAsync("labelDownloads.save", "order-labels.txwb", "application/octet-stream", bytes);
+        status = "Live workbook saved with barcode settings, formulas, and source bindings.";
+    });
+
+    Task ReopenXlsxAsync() => RunAsync(async () =>
+    {
+        var bytes = await control!.SaveAsync(StreamType.SpreadsheetML);
+        var loaded = await control.LoadAsync(bytes, StreamType.SpreadsheetML);
+        // Loading replaces the workbook. Reacquire handles before using its API.
+        labels = await control.Workbook.Sheets.AtAsync(0);
+        var barcode = await labels.Cell("D5").GetBarcodeAsync();
+        var qr = await labels.Cell("E5").GetBarcodeAsync();
+        if (barcode?.Symbology != "code128" || qr?.Symbology != "qrCode")
+            throw new InvalidOperationException("The expected barcode settings were not restored.");
+        orderNumber = await labels.Cell("A5").GetInputAsync();
+        notices = loaded.Warnings.Select(warning => warning.Message).ToArray();
+        await control.SelectRangeAsync(labels, "A5");
+        status = $"XLSX reopened. Barcode bindings restored; {notices.Length} import notices. Change the order number to test the live codes again.";
+    });
+
+    Task OpenAsync(InputFileChangeEventArgs args) => RunAsync(async () =>
+    {
+        var format = Path.GetExtension(args.File.Name).ToLowerInvariant() switch
+        {
+            ".xlsx" => StreamType.SpreadsheetML,
+            ".txwb" => StreamType.InternalWorkbookFormat,
+            _ => throw new InvalidOperationException("Select this sample's XLSX or TXWB workbook.")
+        };
+        await using var stream = args.File.OpenReadStream(16 * 1024 * 1024);
+        var loaded = await control!.LoadAsync(stream, format);
+        labels = await control.Workbook.Sheets.AtAsync(0);
+        orderNumber = await labels.Cell("A5").GetInputAsync();
+        notices = loaded.Warnings.Select(warning => warning.Message).ToArray();
+        await control.SelectRangeAsync(labels, "A5");
+        status = $"{args.File.Name} reopened; {notices.Length} import notices.";
+    });
+
+    async Task RunAsync(Func<Task> action)
+    {
+        if (Unavailable) return;
+        busy = true;
+        try { await action(); }
+        catch (Exception exception) { status = exception.Message; }
+        finally { busy = false; }
+    }
+}
